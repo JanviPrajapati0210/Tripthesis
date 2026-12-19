@@ -18,10 +18,77 @@ That's duplicated across 5 files. This module centralizes it so:
 
 from groq import Groq
 import json
+import re
 from config import GROQ_API_KEY, MODEL, TEMPERATURE, MAX_TOKENS
 
 
 client = Groq(api_key=GROQ_API_KEY)
+
+JSON_OUTPUT_INSTRUCTION = (
+    "Return a single valid JSON object only. Do not include Markdown fences, "
+    "explanations, or any text outside the JSON object."
+)
+MAX_RETRY_TOKENS = 2048
+MAX_ATTEMPTS = 2
+
+
+class _ResponseParsingError(ValueError):
+    def __init__(self, message: str, details: str):
+        super().__init__(message)
+        self.details = details
+
+
+def _extract_json_object(raw: str):
+    """Extract one complete object from a response that has surrounding prose."""
+    candidate = raw.lstrip()
+    if candidate.startswith("{"):
+        start = len(raw) - len(candidate)
+    elif candidate.startswith(("[", '"')):
+        return None
+    else:
+        start = raw.find("{")
+        if start == -1:
+            return None
+
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(raw, start)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_json_object(raw: str) -> dict:
+    if not isinstance(raw, str) or not raw.strip():
+        raise _ResponseParsingError(
+            "returned an empty response",
+            "The model returned no response content.",
+        )
+
+    candidate = raw.strip()
+    fenced = re.fullmatch(
+        r"```(?:json)?\s*(.*?)\s*```",
+        candidate,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if fenced:
+        candidate = fenced.group(1).strip()
+
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        parsed = _extract_json_object(candidate)
+        if parsed is None:
+            raise _ResponseParsingError(
+                "returned malformed or truncated JSON",
+                f"{exc.msg} at character {exc.pos}.",
+            ) from exc
+
+    if not isinstance(parsed, dict):
+        raise _ResponseParsingError(
+            "returned JSON that is not an object",
+            f"Expected a JSON object, received {type(parsed).__name__}.",
+        )
+    return parsed
 
 
 def call_agent(system_prompt: str, user_message: str, label: str, max_tokens: int = None) -> dict:
@@ -37,25 +104,52 @@ def call_agent(system_prompt: str, user_message: str, label: str, max_tokens: in
     Returns either the parsed JSON dict, or {"error": ...} if the call
     failed or the model didn't return valid JSON.
     """
-    try:
-        response = client.chat.completions.create(
-            model=MODEL,
-            temperature=TEMPERATURE,
-            max_tokens=max_tokens or MAX_TOKENS,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message},
-            ],
-        )
-    except Exception as e:
-        return {
-            "error": f"{label} agent could not reach the AI service",
-            "details": str(e),
-        }
+    token_limit = max_tokens if max_tokens is not None else MAX_TOKENS
+    messages = [
+        {
+            "role": "system",
+            "content": f"{system_prompt.strip()}\n\n{JSON_OUTPUT_INSTRUCTION}",
+        },
+        {"role": "user", "content": user_message},
+    ]
 
-    raw = response.choices[0].message.content.strip()
+    for attempt in range(MAX_ATTEMPTS):
+        if attempt:
+            token_limit = max(token_limit, min(token_limit * 2, MAX_RETRY_TOKENS))
+            retry_message = (
+                "Your previous response was empty or was not a complete valid JSON object. "
+                "Return the complete result as one JSON object, following the required schema."
+            )
+            messages.append({"role": "user", "content": retry_message})
 
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {"error": f"{label} agent returned invalid JSON", "raw": raw}
+        try:
+            response = client.chat.completions.create(
+                model=MODEL,
+                temperature=TEMPERATURE,
+                max_tokens=token_limit,
+                response_format={"type": "json_object"},
+                messages=messages,
+            )
+        except Exception as e:
+            return {
+                "error": f"{label} agent could not reach the AI service",
+                "details": str(e),
+            }
+
+        try:
+            raw = response.choices[0].message.content
+        except (AttributeError, IndexError, TypeError) as e:
+            parse_error = _ResponseParsingError(
+                "returned an empty response",
+                f"The model response did not contain message content: {e}.",
+            )
+        else:
+            try:
+                return _parse_json_object(raw)
+            except _ResponseParsingError as e:
+                parse_error = e
+
+    return {
+        "error": f"{label} agent {parse_error}",
+        "details": parse_error.details,
+    }

@@ -45,7 +45,7 @@ Tripthesis solves this with a true multi-agent architecture instead of one large
 - `concurrent.futures.ThreadPoolExecutor` — parallel agent execution
 
 **AI**
-- Groq API (`llama-3.3-70b-versatile`) — powers all six agents
+- Groq API (`openai/gpt-oss-120b`) — powers all six agents with JSON object mode
 - Custom prompt-per-agent design, with a dedicated agent-reviews-agent (feasibility) pattern
 
 **Maps & Location**

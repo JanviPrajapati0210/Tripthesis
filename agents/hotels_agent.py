@@ -1,8 +1,4 @@
-from groq import Groq
-import json
-from config import GROQ_API_KEY, MODEL, TEMPERATURE, MAX_TOKENS
-
-client = Groq(api_key=GROQ_API_KEY)
+from agents.base import call_agent
 
 SYSTEM_PROMPT = """
 You are a hotels and accommodation expert for an AI travel assistant.
@@ -54,19 +50,4 @@ def run(destination: str, duration_days: int, budget: str, travel_style: str) ->
     Recommend the best areas and hotels.
     """
 
-    response = client.chat.completions.create(
-        model=MODEL,
-        temperature=TEMPERATURE,
-        max_tokens=MAX_TOKENS,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_message}
-        ]
-    )
-
-    raw = response.choices[0].message.content.strip()
-
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {"error": "Hotels agent returned invalid JSON", "raw": raw}
+    return call_agent(SYSTEM_PROMPT, user_message, label="Hotels")
