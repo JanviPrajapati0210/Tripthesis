@@ -88,14 +88,18 @@ class CallAgentTests(unittest.TestCase):
         self.assertEqual(mock_client.chat.completions.create.call_count, 2)
         self.assertNotIn("result", result)
 
-    def test_handles_api_exceptions(self):
+    def test_handles_api_exceptions_without_exposing_provider_details(self):
         with patch("agents.base.client") as mock_client:
             mock_client.chat.completions.create.side_effect = RuntimeError("service unavailable")
-
-            result = call_agent("Agent prompt", "Request", "Test")
+            with self.assertLogs("agents.base", level="WARNING") as captured:
+                result = call_agent("Agent prompt", "Request", "Test")
 
         self.assertEqual(result["error"], "Test agent could not reach the AI service")
-        self.assertEqual(result["details"], "service unavailable")
+        self.assertEqual(result["code"], "provider_unavailable")
+        self.assertNotIn("details", result)
+        self.assertNotIn("service unavailable", str(result))
+        self.assertIn("agent=Test", captured.output[0])
+        self.assertIn("RuntimeError", captured.output[0])
         self.assertEqual(mock_client.chat.completions.create.call_count, 1)
 
 

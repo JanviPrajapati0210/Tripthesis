@@ -3,3 +3,4 @@ groq
 python-dotenv
 reportlab
 gunicorn
+pydantic>=2.7,<3

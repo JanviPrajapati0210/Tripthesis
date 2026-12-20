@@ -19,10 +19,14 @@ That's duplicated across 5 files. This module centralizes it so:
 from groq import Groq
 import json
 import re
+import logging
+from pydantic import ValidationError
 from config import GROQ_API_KEY, MODEL, TEMPERATURE, MAX_TOKENS
+from agents.schemas import validate_agent_response
 
 
 client = Groq(api_key=GROQ_API_KEY)
+logger = logging.getLogger(__name__)
 
 JSON_OUTPUT_INSTRUCTION = (
     "Return a single valid JSON object only. Do not include Markdown fences, "
@@ -30,6 +34,7 @@ JSON_OUTPUT_INSTRUCTION = (
 )
 MAX_RETRY_TOKENS = 2048
 MAX_ATTEMPTS = 2
+REQUEST_TIMEOUT_SECONDS = 30
 
 
 class _ResponseParsingError(ValueError):
@@ -129,11 +134,15 @@ def call_agent(system_prompt: str, user_message: str, label: str, max_tokens: in
                 max_tokens=token_limit,
                 response_format={"type": "json_object"},
                 messages=messages,
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
         except Exception as e:
+            # Do not retry ambiguous provider failures: the request may have
+            # reached the provider and retrying can duplicate billed work.
+            logger.warning("LLM request failed for agent=%s error_type=%s", label, type(e).__name__)
             return {
                 "error": f"{label} agent could not reach the AI service",
-                "details": str(e),
+                "code": "provider_unavailable",
             }
 
         try:
@@ -145,11 +154,22 @@ def call_agent(system_prompt: str, user_message: str, label: str, max_tokens: in
             )
         else:
             try:
-                return _parse_json_object(raw)
+                parsed = _parse_json_object(raw)
+                try:
+                    return validate_agent_response(label, parsed)
+                except ValidationError as exc:
+                    parse_error = _ResponseParsingError(
+                        "returned data that did not match its response schema",
+                        "; ".join(
+                            f"{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}"
+                            for issue in exc.errors()[:8]
+                        ),
+                    )
             except _ResponseParsingError as e:
                 parse_error = e
 
     return {
         "error": f"{label} agent {parse_error}",
+        "code": "invalid_model_response",
         "details": parse_error.details,
     }

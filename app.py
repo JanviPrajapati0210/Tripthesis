@@ -1,18 +1,21 @@
-from flask import Flask, render_template, request, Response, session, jsonify
-from agents import flights_agent, hotels_agent, itinerary_agent, budget_agent, culture_agent
+from flask import Flask, render_template, request, Response, session, jsonify, stream_with_context
 from agents.orchestrator import plan_trip
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from agents import flights_agent, hotels_agent, itinerary_agent, budget_agent, culture_agent, feasibility_agent
+from agents import itinerary_agent, feasibility_agent
 import json
 import os
 import urllib.request
 import urllib.parse
 import time
+import secrets
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
 
 app = Flask(__name__)
+app.config.update(MAX_CONTENT_LENGTH=512 * 1024, SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_SECURE=os.getenv("FLASK_COOKIE_SECURE", "0") == "1")
 
 
 def safe_int(value, default):
@@ -37,6 +40,60 @@ if not app.secret_key:
         "(generate one with: python -c \"import secrets; print(secrets.token_hex(32))\")"
     )
 
+_limits_lock = threading.Lock()
+_limit_events = {}
+RATE_LIMITS = {"plan": (4, 3600), "refine": (10, 3600), "pdf": (20, 3600)}
+
+
+def _limit(name, maximum=None, window=3600):
+    if maximum is None:
+        maximum, window = RATE_LIMITS[name]
+    key = (name, request.remote_addr or "unknown")
+    now = time.monotonic()
+    with _limits_lock:
+        events = [stamp for stamp in _limit_events.get(key, []) if now - stamp < window]
+        if len(events) >= maximum:
+            return False
+        events.append(now)
+        _limit_events[key] = events
+    return True
+
+
+def _trip_error(data):
+    if not isinstance(data, dict):
+        return "Invalid request body."
+    for name, maximum in (("destination", 100), ("origin", 100), ("travel_dates", 80), ("interests", 300)):
+        value = data.get(name)
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum:
+            return f"{name.replace('_', ' ').title()} is required and must be at most {maximum} characters."
+    duration = safe_int(data.get("duration_days"), -1)
+    travelers = safe_int(data.get("num_travelers"), -1)
+    if not 1 <= duration <= 30:
+        return "Duration must be a whole number from 1 to 30 days."
+    if not 1 <= travelers <= 20:
+        return "Traveler count must be a whole number from 1 to 20."
+    if data.get("budget_level") not in {"budget", "mid_range", "luxury"}:
+        return "Choose a valid budget level."
+    if data.get("travel_style") not in {"solo", "couple", "family", "friends group"}:
+        return "Choose a valid travel style."
+    return None
+
+
+@app.before_request
+def csrf_guard():
+    if request.method != "POST":
+        return None
+    expected = session.get("csrf_token")
+    provided = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+    if not expected or not provided or not secrets.compare_digest(expected, provided):
+        return jsonify({"error": "Invalid or expired security token.", "code": "csrf_failed"}), 400
+
+
+@app.context_processor
+def csrf_template_value():
+    session.setdefault("csrf_token", secrets.token_urlsafe(32))
+    return {"csrf_token": session["csrf_token"]}
+
 
 @app.route("/")
 def index():
@@ -45,6 +102,8 @@ def index():
 
 @app.route("/plan", methods=["POST"])
 def plan():
+    if not _limit("plan", 4):
+        return jsonify({"error": "Trip planning limit reached. Try again later.", "code": "rate_limited"}), 429
     """Original non-streaming fallback route."""
     user_input = {
         "destination":   request.form.get("destination"),
@@ -56,12 +115,17 @@ def plan():
         "interests":     request.form.get("interests"),
         "num_travelers": request.form.get("num_travelers"),
     }
+    error = _trip_error(user_input)
+    if error:
+        return jsonify({"error": error, "code": "invalid_request"}), 400
     travel_plan = plan_trip(user_input)
     return render_template("result.html", plan=travel_plan)
 
 
 @app.route("/plan-stream", methods=["POST"])
 def plan_stream():
+    if not _limit("plan", 4):
+        return jsonify({"error": "Trip planning limit reached. Try again later.", "code": "rate_limited"}), 429
     """
     SSE entry point.
     Saves form data to session, renders stream.html immediately.
@@ -77,6 +141,11 @@ def plan_stream():
         "interests":     request.form.get("interests"),
         "num_travelers": request.form.get("num_travelers"),
     }
+    error = _trip_error(session["user_input"])
+    if error:
+        session.pop("user_input", None)
+        return jsonify({"error": error, "code": "invalid_request"}), 400
+    session.permanent = True
     return render_template("stream.html", user_input=session["user_input"])
 
 
@@ -96,6 +165,7 @@ def stream_events():
     interests     = user_input.get("interests", "beaches, food")
     num_travelers = safe_int(user_input.get("num_travelers"), 2)
 
+    @stream_with_context
     def generate():
         def event(agent_name, data):
             payload = json.dumps({"agent": agent_name, "data": data})
@@ -111,47 +181,53 @@ def stream_events():
         for msg in labels.values():
             yield event("status", {"message": msg})
 
-        itinerary_result = None
+        import queue
+        import threading
+        result_queue = queue.Queue()
+        finished = threading.Event()
+        collected = {}
+        def run_orchestration():
+            try:
+                collected.update(plan_trip(user_input, on_result=lambda name, result: result_queue.put((name, result))))
+            except Exception:
+                app.logger.exception("Trip orchestration failed")
+            finally:
+                finished.set()
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {
-                pool.submit(flights_agent.run, destination, origin, duration_days, travel_dates): "flights",
-                pool.submit(hotels_agent.run, destination, duration_days, budget_level, travel_style): "hotels",
-                pool.submit(itinerary_agent.run, destination, duration_days, travel_style, interests): "itinerary",
-                pool.submit(budget_agent.run, destination, duration_days, budget_level, num_travelers): "budget",
-                pool.submit(culture_agent.run, destination, travel_style, duration_days): "culture",
-            }
-
-            
-            feasibility_future = None
-
-            for future in as_completed(futures):
-                agent_name = futures[future]
-                result = future.result()
+        worker = threading.Thread(target=run_orchestration, name="trip-orchestration", daemon=True)
+        worker.start()
+        try:
+            emitted = set()
+            while not finished.is_set() or not result_queue.empty():
+                try:
+                    agent_name, result = result_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                collected[agent_name] = result
+                emitted.add(agent_name)
                 yield event(agent_name, result)
-
-                if agent_name == "itinerary":
-                    itinerary_result = result
-                    yield event("status", {"message": "🔍 Feasibility agent reviewing your itinerary..."})
-                    feasibility_future = pool.submit(
-                        feasibility_agent.run, destination, itinerary_result, travel_style
-                    )
-
-            if feasibility_future is not None:
-                feasibility_result = feasibility_future.result()
-                yield event("feasibility", feasibility_result)
-
+            travel_plan = collected
+        except GeneratorExit:
+            # The daemon worker may still finish provider requests. Its own
+            # bounded pool and provider timeouts control those resources.
+            raise
+        except Exception:
+            app.logger.exception("Trip orchestration failed")
+            travel_plan = {"meta": {"destination": destination, "origin": origin,
+                "duration_days": duration_days, "travel_dates": travel_dates,
+                "travel_style": travel_style, "num_travelers": num_travelers,
+                "budget_level": budget_level}}
+        for agent_name in ("flights", "hotels", "itinerary", "budget", "culture", "feasibility"):
+            if agent_name not in collected:
+                collected[agent_name] = {"error": "Trip planning failed. Please retry."}
+                yield event(agent_name, collected[agent_name])
+        travel_plan = collected
+        itinerary_result = travel_plan.get("itinerary", {})
         yield event("status", {"message": "🗺️ Mapping your itinerary places..."})
         map_pins = geocode_places(itinerary_result or {}, destination)
         yield event("map", {"pins": map_pins})
 
-        meta = {
-            "destination": destination, "origin": origin,
-            "duration_days": duration_days, "travel_dates": travel_dates,
-            "travel_style": travel_style, "num_travelers": num_travelers,
-            "budget_level": budget_level
-        }
-        yield event("done", {"meta": meta})
+        yield event("done", {"meta": travel_plan.get("meta", {})})
 
     return Response(
         generate(),
@@ -240,7 +316,9 @@ def save_plan():
     from inside a generator is unreliable. It's cleaner to let
     the frontend assemble the full plan and send it back.
     """
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or len(request.get_data()) > 256 * 1024:
+        return jsonify({"error": "Invalid or oversized plan payload.", "code": "invalid_request"}), 400
     session["travel_plan"] = data
     return jsonify({"status": "saved"})
 
@@ -254,19 +332,31 @@ def refine_itinerary():
     updated itinerary and re-geocodes the map. Flights, hotels, budget,
     and culture are left completely untouched.
     """
-    data = request.get_json(silent=True) or {}
+    if not _limit("refine", 10):
+        return jsonify({"error": "Refinement limit reached. Try again later.", "code": "rate_limited"}), 429
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON request body is required.", "code": "invalid_request"}), 400
 
     destination        = data.get("destination", "Goa")
     duration_days      = safe_int(data.get("duration_days"), 5)
     travel_style        = data.get("travel_style", "couple")
     current_itinerary   = data.get("itinerary", {})
-    feedback            = (data.get("feedback") or "").strip()
+    feedback_value = data.get("feedback")
+    if not isinstance(feedback_value, str) or len(feedback_value) > 2000:
+        return jsonify({"error": "Feedback must be text of at most 2000 characters.", "code": "invalid_request"}), 400
+    feedback = feedback_value.strip()
 
     if not feedback:
         return jsonify({"error": "Tell me what you'd like to change about the itinerary."}), 400
 
-    if not current_itinerary or not current_itinerary.get("itinerary"):
+    if not isinstance(current_itinerary, dict) or not current_itinerary.get("itinerary"):
         return jsonify({"error": "No existing itinerary to refine yet."}), 400
+    try:
+        from agents.schemas import ItineraryResponse
+        current_itinerary = ItineraryResponse.model_validate(current_itinerary).model_dump(mode="json")
+    except Exception:
+        return jsonify({"error": "The supplied itinerary is invalid.", "code": "invalid_itinerary"}), 400
 
     updated_itinerary = itinerary_agent.refine(
         destination=destination,
@@ -309,13 +399,31 @@ def download_pdf():
     from io import BytesIO
 
     
+    if not _limit("pdf", 20):
+        return jsonify({"error": "PDF download limit reached.", "code": "rate_limited"}), 429
     plan_json = request.form.get("plan_data", "{}")
-    travel_plan = json.loads(plan_json)
+    try:
+        if len(plan_json) > 256 * 1024:
+            raise ValueError("payload too large")
+        travel_plan = json.loads(plan_json)
+        if not isinstance(travel_plan, dict):
+            raise ValueError("plan must be an object")
+        if not isinstance(travel_plan.get("meta", {}), dict):
+            raise ValueError("meta must be an object")
+        for key in ("flights", "hotels", "itinerary", "budget", "culture", "feasibility"):
+            if key in travel_plan and not isinstance(travel_plan[key], dict):
+                raise ValueError("agent result must be an object")
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid or oversized travel plan.", "code": "invalid_pdf_data"}), 400
 
     destination = travel_plan.get("meta", {}).get("destination", "trip")
     filename = f"travel-plan-{destination.lower().replace(' ', '-')}.pdf"
 
-    pdf_bytes = generate_pdf(travel_plan)
+    try:
+        pdf_bytes = generate_pdf(travel_plan)
+    except Exception:
+        app.logger.exception("PDF generation failed")
+        return jsonify({"error": "Could not generate the PDF from this plan.", "code": "pdf_generation_failed"}), 400
     buffer = BytesIO(pdf_bytes)
     buffer.seek(0)
 

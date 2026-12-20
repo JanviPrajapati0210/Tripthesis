@@ -391,6 +391,9 @@ function downloadPDF() {
   const form  = document.createElement("form");
   form.method = "POST";
   form.action = "/download-pdf";
+  const csrf = document.createElement("input");
+  csrf.type = "hidden"; csrf.name = "csrf_token"; csrf.value = {{ csrf_token | tojson }};
+  form.appendChild(csrf);
 
   const input   = document.createElement("input");
   input.type    = "hidden";
@@ -655,18 +658,22 @@ function renderBudget(data) {
   Object.entries(data.budget_breakdown || {}).forEach(([cat, vals]) => {
     html += `<div class="budget-row">
       <span class="budget-category">${cat.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase())}</span>
-      <span class="budget-range">₹${vals.min} – ₹${vals.max}</span>
+      <span class="budget-range">₹${vals.min ?? 'Unavailable'} – ₹${vals.max ?? 'Unavailable'}</span>
       <span class="budget-note">${vals.note}</span>
     </div>`;
   });
   html += '</div>';
   if (data.total) {
     html += `<div class="total-cards">
-      <div class="total-card total-budget"><span>Budget trip</span><strong>₹${data.total.budget_trip}</strong></div>
-      <div class="total-card total-mid"><span>Comfortable</span><strong>₹${data.total.comfortable_trip}</strong></div>
-      <div class="total-card total-luxury"><span>Luxury</span><strong>₹${data.total.luxury_trip}</strong></div>
+      <div class="total-card total-budget"><span>Budget trip</span><strong>${data.total.budget_trip == null ? 'Unavailable' : `₹${data.total.budget_trip}`}</strong></div>
+      <div class="total-card total-mid"><span>Comfortable</span><strong>${data.total.comfortable_trip == null ? 'Unavailable' : `₹${data.total.comfortable_trip}`}</strong></div>
+      <div class="total-card total-luxury"><span>Luxury</span><strong>${data.total.luxury_trip == null ? 'Unavailable' : `₹${data.total.luxury_trip}`}</strong></div>
     </div>`;
   }
+  if (data.per_person) {
+    html += `<p class="budget-note">Per person (₹): budget ${data.per_person.budget_trip ?? 'Unavailable'}, comfortable ${data.per_person.comfortable_trip ?? 'Unavailable'}, luxury ${data.per_person.luxury_trip ?? 'Unavailable'}.</p>`;
+  }
+  html += `<p class="budget-note">${data.estimate_status === 'partial' ? 'Some category estimates are unavailable. ' : ''}Estimated in ${data.currency || 'INR'}; not provider-verified prices.</p>`;
   if (data.money_saving_tips?.length) {
     html += '<ul class="tips-list">';
     data.money_saving_tips.forEach(t => html += `<li>${t}</li>`);
@@ -731,7 +738,7 @@ async function submitRefine() {
   try {
     const res = await fetch("/refine-itinerary", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": {{ csrf_token | tojson }} },
       body: JSON.stringify({
         destination:    userInput.destination,
         duration_days:  userInput.duration_days,

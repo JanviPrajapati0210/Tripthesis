@@ -15,6 +15,7 @@ agent's result.
 """
 
 from agents.base import call_agent
+from agents.schemas import ItineraryResponse
 import json
 
 SYSTEM_PROMPT = """
@@ -68,6 +69,20 @@ def run(destination: str, itinerary_result: dict, travel_style: str) -> dict:
             "summary": "No itinerary was available to review.",
             "day_reviews": [],
             "suggestions": []
+        }
+
+    # Internal callers such as refinement can pass a dictionary directly.
+    # Validate it before using it as context for another model call.
+    try:
+        itinerary_result = ItineraryResponse.model_validate(itinerary_result).model_dump(mode="json")
+    except Exception:
+        return {
+            "overall_feasibility": "unknown",
+            "summary": "The itinerary was invalid and could not be reviewed.",
+            "day_reviews": [],
+            "suggestions": [],
+            "error": "Itinerary data was invalid.",
+            "code": "invalid_agent_input",
         }
 
     user_message = f"""

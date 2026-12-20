@@ -244,7 +244,7 @@
           {% for category, values in plan.budget.budget_breakdown.items() %}
           <div class="budget-row">
             <span class="budget-category">{{ category | replace('_', ' ') | title }}</span>
-            <span class="budget-range">₹{{ values.min }} – ₹{{ values.max }}</span>
+              <span class="budget-range">₹{{ values.min if values.min is not none else 'Unavailable' }} – ₹{{ values.max if values.max is not none else 'Unavailable' }}</span>
             <span class="budget-note">{{ values.note }}</span>
           </div>
           {% endfor %}
@@ -254,15 +254,15 @@
         <div class="total-cards">
           <div class="total-card total-budget">
             <span>Budget trip</span>
-            <strong>₹{{ plan.budget.total.budget_trip }}</strong>
+            <strong>{{ '₹' ~ plan.budget.total.budget_trip if plan.budget.total.budget_trip is not none else 'Unavailable' }}</strong>
           </div>
           <div class="total-card total-mid">
             <span>Comfortable</span>
-            <strong>₹{{ plan.budget.total.comfortable_trip }}</strong>
+            <strong>{{ '₹' ~ plan.budget.total.comfortable_trip if plan.budget.total.comfortable_trip is not none else 'Unavailable' }}</strong>
           </div>
           <div class="total-card total-luxury">
             <span>Luxury</span>
-            <strong>₹{{ plan.budget.total.luxury_trip }}</strong>
+            <strong>{{ '₹' ~ plan.budget.total.luxury_trip if plan.budget.total.luxury_trip is not none else 'Unavailable' }}</strong>
           </div>
         </div>
         {% endif %}

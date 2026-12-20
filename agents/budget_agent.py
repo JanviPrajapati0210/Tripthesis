@@ -1,9 +1,11 @@
 from agents.base import call_agent
+from agents.budget_calculator import calculate_budget
 
 SYSTEM_PROMPT = """
 You are a travel budget estimation expert for an AI travel assistant.
 
-Your ONLY job is to calculate a realistic trip budget breakdown.
+Suggest realistic individual category estimate ranges and notes. Do not
+calculate trip totals; Python calculates totals from your category ranges.
 Always respond in valid JSON with this exact structure:
 
 {
@@ -17,11 +19,7 @@ Always respond in valid JSON with this exact structure:
     "activities": {"min": 2000, "max": 5000, "note": "Entry fees, water sports"},
     "shopping_misc": {"min": 1000, "max": 5000, "note": "Souvenirs, toiletries"}
   },
-  "total": {
-    "budget_trip": 19000,
-    "comfortable_trip": 35000,
-    "luxury_trip": 65000
-  },
+  "total": {"budget_trip": 0, "comfortable_trip": 0, "luxury_trip": 0},
   "money_saving_tips": ["Eat at local shacks instead of tourist restaurants"]
 }
 
@@ -42,4 +40,10 @@ def run(destination: str, duration_days: int, budget_level: str, num_travelers: 
     Give a realistic, itemized cost breakdown in INR.
     """
 
-    return call_agent(SYSTEM_PROMPT, user_message, label="Budget")
+    estimates = call_agent(SYSTEM_PROMPT, user_message, label="Budget")
+    if "error" in estimates:
+        return estimates
+    try:
+        return calculate_budget(estimates, duration_days, num_travelers)
+    except ValueError:
+        return {"error": "Budget agent returned invalid cost estimates.", "code": "invalid_budget_estimate"}
