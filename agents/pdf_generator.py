@@ -1,4 +1,5 @@
 from io import BytesIO
+import math
 from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -27,8 +28,38 @@ BORDER      = colors.HexColor("#E2E8F0")
 
 
 def safe_text(value):
-    """Escape untrusted values before embedding them in ReportLab paragraph XML."""
-    return escape(str(value) if value is not None else "")
+    """Escape plain text for ReportLab's XML parser and discard illegal controls."""
+    text = str(value) if value is not None else ""
+    text = "".join(
+        char for char in text
+        if char in "\t\n\r" or 0x20 <= ord(char) <= 0xD7FF
+        or 0xE000 <= ord(char) <= 0xFFFD or 0x10000 <= ord(char) <= 0x10FFFF
+    )
+    return escape(text)
+
+
+def geographic_metric(value, unit):
+    """Format a valid nonnegative estimate without converting missing data to zero."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        return "Unavailable"
+    return f"{value:.1f} {unit}"
+
+
+def budget_metric(value, currency="INR"):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        return "Unavailable"
+    return f"{currency} {value:,.0f}"
+
+
+def table_paragraph(value, font_size=8, bold=False):
+    """Wrap and safely render untrusted table text across pages and columns."""
+    style = ParagraphStyle(
+        "TripTableCell", fontName="Helvetica-Bold" if bold else "Helvetica", fontSize=font_size,
+        leading=font_size + 3, textColor=SLATE, spaceAfter=0,
+    )
+    return Paragraph(safe_text(value), style)
 
 
 def build_styles():
@@ -130,7 +161,8 @@ def kv_table(rows, col_widths, bg=GRAY_BG):
     Creates a simple two-column key-value table.
     rows = [("Label", "Value"), ...]
     """
-    table = Table(rows, colWidths=col_widths)
+    wrapped_rows = [[table_paragraph(label, 9, bold=True), table_paragraph(value, 9)] for label, value in rows]
+    table = Table(wrapped_rows, colWidths=col_widths, repeatRows=0)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), bg),
         ("FONTNAME",   (0, 0), (0, -1), "Helvetica-Bold"),
@@ -208,12 +240,12 @@ def generate_pdf(travel_plan: dict) -> bytes:
             rows = [["Route", "Type", "Duration", "Est. Cost (INR)"]]
             for r in routes:
                 rows.append([
-                    safe_text(r.get("route", "")),
-                    safe_text(r.get("type", "")),
-                    safe_text(r.get("duration", "")),
-                    safe_text(r.get("estimated_cost_inr", "")),
+                    table_paragraph(r.get("route", "")),
+                    table_paragraph(r.get("type", "")),
+                    table_paragraph(r.get("duration", "")),
+                    table_paragraph(r.get("estimated_cost_inr", "")),
                 ])
-            t = Table(rows, colWidths=[55*mm, 30*mm, 35*mm, 50*mm])
+            t = Table(rows, colWidths=[55*mm, 30*mm, 35*mm, 50*mm], repeatRows=1)
             t.setStyle(TableStyle([
                 ("BACKGROUND",    (0, 0), (-1, 0), INDIGO),
                 ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
@@ -241,7 +273,7 @@ def generate_pdf(travel_plan: dict) -> bytes:
                 styles["body"]
             ))
         for tip in flights.get("travel_tips", []):
-            story.append(Paragraph(f"• {tip}", styles["tip"]))
+            story.append(Paragraph(f"• {safe_text(tip)}", styles["tip"]))
 
     story.append(Spacer(1, 6*mm))
 
@@ -254,8 +286,8 @@ def generate_pdf(travel_plan: dict) -> bytes:
         if areas:
             rows = [["Area", "Why stay here", "Hotel type"]]
             for a in areas:
-                rows.append([safe_text(a.get("area","")), safe_text(a.get("why","")), safe_text(a.get("hotel_type",""))])
-            t = Table(rows, colWidths=[40*mm, 90*mm, 40*mm])
+                rows.append([table_paragraph(a.get("area", "")), table_paragraph(a.get("why", "")), table_paragraph(a.get("hotel_type", ""))])
+            t = Table(rows, colWidths=[40*mm, 90*mm, 40*mm], repeatRows=1)
             t.setStyle(TableStyle([
                 ("BACKGROUND",    (0, 0), (-1, 0), TEAL),
                 ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
@@ -273,7 +305,7 @@ def generate_pdf(travel_plan: dict) -> bytes:
 
         bd = hotels.get("budget_breakdown", {})
         if bd:
-            story.append(Paragraph("<b>Price ranges per night:</b>", styles["sub_title"]))
+            story.append(Paragraph("<b>Estimated price ranges per night (not provider-verified):</b>", styles["sub_title"]))
             story.append(kv_table([
                 ("Budget",    bd.get("budget", "—")),
                 ("Mid-range", bd.get("mid_range", "—")),
@@ -283,7 +315,7 @@ def generate_pdf(travel_plan: dict) -> bytes:
 
         if hotels.get("booking_tips"):
             for tip in hotels["booking_tips"]:
-                story.append(Paragraph(f"• {tip}", styles["tip"]))
+                story.append(Paragraph(f"• {safe_text(tip)}", styles["tip"]))
 
     story.append(Spacer(1, 6*mm))
 
@@ -325,7 +357,7 @@ def generate_pdf(travel_plan: dict) -> bytes:
                 Paragraph(safe_text(", ".join(map(str, day["places"]))), styles["body_muted"])
             ])
 
-        if day.get("estimated_local_spend_inr"):
+        if day.get("estimated_local_spend_inr") is not None:
             body_rows.append([
                 Paragraph("💰 Daily est.", styles["time_label"]),
                 Paragraph(f"₹{day['estimated_local_spend_inr']}", styles["body"])
@@ -373,11 +405,11 @@ def generate_pdf(travel_plan: dict) -> bytes:
             rows = [["Day", "Status", "Note"]]
             for r in day_reviews:
                 rows.append([
-                    str(r.get("day", "")),
-                    r.get("status", "").replace("_", " ").title(),
-                    safe_text(r.get("note", ""))
+                    table_paragraph(r.get("day", "")),
+                    table_paragraph(r.get("status", "").replace("_", " ").title()),
+                    table_paragraph(r.get("note", ""))
                 ])
-            t = Table(rows, colWidths=[15*mm, 30*mm, 125*mm])
+            t = Table(rows, colWidths=[15*mm, 30*mm, 125*mm], repeatRows=1)
             t.setStyle(TableStyle([
                 ("BACKGROUND",    (0, 0), (-1, 0), colors.HexColor("#334155")),
                 ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
@@ -401,6 +433,38 @@ def generate_pdf(travel_plan: dict) -> bytes:
     # ── BUDGET SECTION ────────────────────────────────────────────────
 
     
+    geographic = feasibility.get("geographic_analysis") if isinstance(feasibility, dict) else None
+    if isinstance(geographic, dict):
+        story.append(section_header("🗺️", "Geographic Estimates", "Geographic Service", styles))
+        status = geographic.get("road_routes_status", "unavailable")
+        if status == "unavailable":
+            story.append(Paragraph(
+                "Geographic data unavailable. Road distance and estimated driving time could not be assessed.",
+                styles["body_muted"],
+            ))
+        else:
+            if status == "partial":
+                story.append(Paragraph(
+                    "Partial route information. Estimates are not traffic-aware.", styles["body_muted"]
+                ))
+            for day in geographic.get("days", []):
+                if not isinstance(day, dict):
+                    continue
+                day_num = safe_text(day.get("day", "?"))
+                line = (
+                    f"<b>Day {day_num}</b> — "
+                    f"Straight-line distance: {safe_text(geographic_metric(day.get('total_straight_line_distance_km'), 'km'))}; "
+                    f"Road distance: {safe_text(geographic_metric(day.get('total_road_distance_km'), 'km'))}; "
+                    f"Estimated driving time: {safe_text(geographic_metric(day.get('total_estimated_driving_duration_minutes'), 'min'))}"
+                )
+                story.append(Paragraph(line, styles["body_muted"]))
+        warnings = geographic.get("geographic_warnings", feasibility.get("geographic_warnings", []))
+        if isinstance(warnings, list):
+            for warning in warnings[:5]:
+                story.append(Paragraph(f"• {safe_text(warning)}", styles["tip"]))
+        story.append(Paragraph("Driving durations are estimates and do not include live traffic.", styles["body_muted"]))
+        story.append(Spacer(1, 6*mm))
+
     budget = travel_plan.get("budget", {})
     story.append(section_header("💰", "Budget Breakdown", "Budget Agent", styles))
 
@@ -411,11 +475,11 @@ def generate_pdf(travel_plan: dict) -> bytes:
             for cat, vals in breakdown.items():
                 rows.append([
                     cat.replace("_", " ").title(),
-                    safe_text(vals.get("min", "")),
-                    safe_text(vals.get("max", "")),
-                    safe_text(vals.get("note", ""))
+                    table_paragraph(vals.get("min") if vals.get("min") is not None else "Unavailable"),
+                    table_paragraph(vals.get("max") if vals.get("max") is not None else "Unavailable"),
+                    table_paragraph(vals.get("note", ""))
                 ])
-            t = Table(rows, colWidths=[45*mm, 25*mm, 25*mm, 75*mm])
+            t = Table(rows, colWidths=[45*mm, 25*mm, 25*mm, 75*mm], repeatRows=1)
             t.setStyle(TableStyle([
                 ("BACKGROUND",    (0, 0), (-1, 0), colors.HexColor("#92400E")),
                 ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
@@ -433,13 +497,25 @@ def generate_pdf(travel_plan: dict) -> bytes:
             story.append(Spacer(1, 4*mm))
 
         total = budget.get("total", {})
-        if total:
+        currency = safe_text(budget.get("currency", "INR"))
+        if isinstance(total, dict) and total:
             story.append(Paragraph("<b>Total trip estimates:</b>", styles["sub_title"]))
             story.append(kv_table([
-                ("Budget trip",    f"₹{total.get('budget_trip', '—')}"),
-                ("Comfortable",    f"₹{total.get('comfortable_trip', '—')}"),
-                ("Luxury",         f"₹{total.get('luxury_trip', '—')}"),
+                ("Budget trip", budget_metric(total.get("budget_trip"), currency)),
+                ("Comfortable", budget_metric(total.get("comfortable_trip"), currency)),
+                ("Luxury", budget_metric(total.get("luxury_trip"), currency)),
             ], [50*mm, 120*mm], AMBER_BG))
+            per_person = budget.get("per_person", {})
+            if isinstance(per_person, dict) and per_person:
+                story.append(kv_table([
+                    ("Per person ? budget", budget_metric(per_person.get("budget_trip"), currency)),
+                    ("Per person ? comfortable", budget_metric(per_person.get("comfortable_trip"), currency)),
+                    ("Per person ? luxury", budget_metric(per_person.get("luxury_trip"), currency)),
+                ], [50*mm, 120*mm], AMBER_BG))
+            story.append(Paragraph(
+                "All travel and budget amounts are estimates, not provider-verified prices or availability.",
+                styles["body_muted"],
+            ))
             story.append(Spacer(1, 4*mm))
 
         for tip in budget.get("money_saving_tips", []):
@@ -457,8 +533,8 @@ def generate_pdf(travel_plan: dict) -> bytes:
             story.append(Paragraph("<b>Must-try food:</b>", styles["sub_title"]))
             rows = [["Dish", "Description", "Where to try"]]
             for f in foods:
-                rows.append([safe_text(f.get("dish","")), safe_text(f.get("description","")), safe_text(f.get("where_to_try",""))])
-            t = Table(rows, colWidths=[40*mm, 90*mm, 40*mm])
+                rows.append([table_paragraph(f.get("dish", "")), table_paragraph(f.get("description", "")), table_paragraph(f.get("where_to_try", ""))])
+            t = Table(rows, colWidths=[40*mm, 90*mm, 40*mm], repeatRows=1)
             t.setStyle(TableStyle([
                 ("BACKGROUND",    (0, 0), (-1, 0), TEAL),
                 ("TEXTCOLOR",     (0, 0), (-1, 0), WHITE),
@@ -477,7 +553,7 @@ def generate_pdf(travel_plan: dict) -> bytes:
         if culture.get("cultural_tips"):
             story.append(Paragraph("<b>Cultural tips:</b>", styles["sub_title"]))
             for tip in culture["cultural_tips"]:
-                story.append(Paragraph(f"• {tip}", styles["tip"]))
+                story.append(Paragraph(f"• {safe_text(tip)}", styles["tip"]))
             story.append(Spacer(1, 3*mm))
 
         gems = culture.get("hidden_gems", [])

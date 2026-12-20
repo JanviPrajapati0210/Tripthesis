@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Trip History — Tripthesis</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <nav class="app-nav" aria-label="Main navigation">
+    <a class="brand" href="/">Tripthesis</a>
+    <div class="nav-actions">
+      {% if current_user %}<span class="user-label">Signed in as {{ current_user.display_name }}</span>{% endif %}
+      <a href="/">Plan a trip</a>
+      <form method="post" action="/logout" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Log out</button></form>
+    </div>
+  </nav>
+  <header class="result-hero">
+    <a class="back-link" href="/">Plan another trip</a>
+    <div class="badge">Saved plans</div>
+    <h1>Trip History</h1>
+    <p class="subtitle">Your saved trips</p>
+  </header>
+  <main class="container" style="padding-top:32px">
+    {% if load_error %}
+      <p class="error-msg" role="alert">{{ load_error }}</p>
+    {% elif not trips %}
+      <p id="empty-state">No saved trips yet. Plans are saved here after generation.</p>
+    {% else %}
+      <div class="card-grid" id="trip-list">
+        {% for trip in trips %}
+        <article class="card" id="trip-{{ trip.id }}">
+          <h2 class="card-title">{{ trip.destination }}</h2>
+          <p>From {{ trip.origin }}</p>
+          <p>{{ trip.duration_days }} days · {{ trip.num_travelers }} traveller(s)</p>
+          <p class="section-agent">Created {{ trip.created_at }}</p>
+          <p style="margin-top:12px">
+            <a class="btn-primary" href="/trips/{{ trip.id }}">Open trip</a>
+        <button class="btn-secondary" type="button" data-trip-id="{{ trip.id }}" onclick="deleteTrip(this)">Delete</button>
+          </p>
+        </article>
+        {% endfor %}
+      </div>
+    {% endif %}
+    <p id="history-error" class="error-msg" role="alert"></p>
+  </main>
+  <script>
+    async function deleteTrip(button) {
+      const id = button.dataset.tripId;
+      if (!window.confirm('Delete this saved trip? This cannot be undone.')) return;
+      button.disabled = true;
+      const error = document.getElementById('history-error');
+      error.textContent = '';
+      try {
+        const response = await fetch(`/api/trips/${encodeURIComponent(id)}`, {
+          method: 'DELETE', headers: { 'X-CSRF-Token': {{ csrf_token | tojson }} }
+        });
+        let data = {};
+        try { data = await response.json(); } catch (_) { /* Keep the user-facing fallback below. */ }
+        if (!response.ok) throw new Error(data.error || 'Could not delete this trip.');
+        document.getElementById(`trip-${CSS.escape(id)}`)?.remove();
+        if (!document.querySelector('#trip-list article')) {
+          document.getElementById('trip-list')?.remove();
+          const empty = document.createElement('p');
+          empty.id = 'empty-state';
+          empty.textContent = 'No saved trips yet.';
+          document.querySelector('main').prepend(empty);
+        }
+      } catch (err) {
+        error.textContent = err.message || 'Could not delete this trip. Please try again.';
+        button.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>

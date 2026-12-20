@@ -36,6 +36,7 @@
       background: var(--accent); animation: pulse 1s infinite;
     }
     .status-dot.done { background: #22c55e; animation: none; }
+    .status-dot.failed, .progress-dot.failed { background: #ef4444; animation: none; }
     @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
     .status-text { font-size: 14px; color: var(--muted); }
 
@@ -114,6 +115,7 @@
       font-weight: 500;
     }
     .done-banner.visible { display: block; }
+    .error-banner { color: #fca5a5; }
 
     
     .pdf-btn {
@@ -179,14 +181,14 @@
   
   <div class="status-bar">
     <div class="status-dot" id="status-dot"></div>
-    <span class="status-text" id="status-text">Starting agents...</span>
-    <div class="progress-track">
-      <div class="progress-dot" id="dot-flights"   title="Flights"></div>
-      <div class="progress-dot" id="dot-hotels"    title="Hotels"></div>
-      <div class="progress-dot" id="dot-itinerary" title="Itinerary"></div>
-      <div class="progress-dot" id="dot-feasibility" title="Feasibility"></div>
-      <div class="progress-dot" id="dot-budget"    title="Budget"></div>
-      <div class="progress-dot" id="dot-culture"   title="Culture"></div>
+    <span class="status-text" id="status-text" role="status" aria-live="polite">Starting agents...</span>
+    <div class="progress-track" role="group" aria-label="Agent progress">
+      <div class="progress-dot" id="dot-flights" title="Flights" aria-label="Flights pending"></div>
+      <div class="progress-dot" id="dot-hotels" title="Hotels" aria-label="Hotels pending"></div>
+      <div class="progress-dot" id="dot-itinerary" title="Itinerary" aria-label="Itinerary pending"></div>
+      <div class="progress-dot" id="dot-feasibility" title="Feasibility" aria-label="Feasibility pending"></div>
+      <div class="progress-dot" id="dot-budget" title="Budget" aria-label="Budget pending"></div>
+      <div class="progress-dot" id="dot-culture" title="Culture" aria-label="Culture pending"></div>
     </div>
   </div>
 
@@ -271,6 +273,7 @@
       <div id="map-container">
         <div id="travel-map"></div>
       </div>
+      <p class="form-status" id="map-status" role="status"></p>
       
       <div class="map-legend" id="map-legend"></div>
     </section>
@@ -294,7 +297,11 @@
     </section>
 
     <div class="done-banner" id="done-banner">
+      <div id="persistence-status" class="pdf-status" aria-live="polite"></div>
+      <p style="margin:8px 0"><a href="/trips">View saved trip history</a></p>
       <div style="margin-bottom:14px">✦ Your complete travel plan is ready — scroll up to explore</div>
+      <p id="completion-message" role="status" aria-live="polite"></p>
+      <p class="retry-link"><a href="/">Return to the planning form to retry</a></p>
       <button class="pdf-btn" id="pdf-btn" onclick="downloadPDF()">
         ⬇ Download PDF
       </button>
@@ -304,6 +311,8 @@
   </div>
 
   <footer>
+    <p>Trip history · Signed in as {{ current_user.display_name }}</p>
+    <form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit">Log out</button></form>
     <p>Built with Flask + Groq API · Multi-agent architecture · <a href="/">Plan another trip →</a></p>
   </footer>
 
@@ -315,17 +324,29 @@
 const source = new EventSource("/stream-events");
 const userInput = {{ user_input | tojson }};
 
-let completedAgents = 0;
+const completedAgents = new Set();
+let streamFinished = false;
 const agentOrder = ["flights", "hotels", "itinerary", "feasibility", "budget", "culture"];
 document.getElementById("dot-flights").classList.add("active");
+document.getElementById("dot-flights").setAttribute("aria-label", "flights in progress");
 source.onmessage = function(event) {
-  const msg = JSON.parse(event.data);
+  let msg;
+  try { msg = JSON.parse(event.data); }
+  catch (_) { failStream("The server sent an unreadable update. Please retry the plan."); return; }
 
   if (msg.agent === "status") { updateStatus(msg.data.message); return; }
 
   if (msg.agent === "done") {
-    
+    if (streamFinished) return;
+    streamFinished = true;
     travelPlanData.meta = msg.data.meta;
+    const persistence = msg.data.meta?.persistence;
+    const persistenceStatus = document.getElementById("persistence-status");
+    if (persistenceStatus && persistence) {
+      persistenceStatus.textContent = persistence.status === "saved"
+        ? "Trip saved to your trip history."
+        : (persistence.message || "Trip history could not save this plan.");
+    }
     finishStream();
     return;
   }
@@ -334,16 +355,17 @@ source.onmessage = function(event) {
   if (msg.agent === "map") { renderMap(msg.data.pins); return; }
 
   
+  if (!agentOrder.includes(msg.agent) || completedAgents.has(msg.agent)) return;
   travelPlanData[msg.agent] = msg.data;
 
   renderSection(msg.agent, msg.data);
-  markAgentDone(msg.agent);
+  markAgentDone(msg.agent, Boolean(msg.data?.error));
 };
 
 source.onerror = function() {
-  updateStatus("⚠️ Connection lost — please refresh.");
-  document.getElementById("status-dot").style.background = "#ef4444";
-  source.close();
+  if (!streamFinished) {
+    failStream("The planning connection ended before completion. Refresh to try again.");
+  }
 };
 
 
@@ -351,13 +373,22 @@ function updateStatus(text) {
   document.getElementById("status-text").textContent = text;
 }
 
-function markAgentDone(agentName) {
-  completedAgents++;
+function markAgentDone(agentName, failed = false) {
+  if (completedAgents.has(agentName)) return;
+  completedAgents.add(agentName);
   const dot = document.getElementById("dot-" + agentName);
-  if (dot) { dot.classList.remove("active"); dot.classList.add("complete"); }
-  const nextAgent = agentOrder[completedAgents];
-  if (nextAgent) document.getElementById("dot-" + nextAgent)?.classList.add("active");
-  if (completedAgents === 1) document.getElementById("skeleton").style.display = "none";
+  if (dot) {
+    dot.classList.remove("active");
+    dot.classList.add(failed ? "failed" : "complete");
+    dot.setAttribute("aria-label", `${agentName} ${failed ? "failed" : "complete"}`);
+  }
+  const nextAgent = agentOrder.find(name => !completedAgents.has(name));
+  if (nextAgent) {
+    const nextDot = document.getElementById("dot-" + nextAgent);
+    nextDot?.classList.add("active");
+    nextDot?.setAttribute("aria-label", `${nextAgent} in progress`);
+  }
+  document.getElementById("skeleton").style.display = "none";
 }
 
 function showSection(id) {
@@ -378,47 +409,76 @@ function finishStream() {
   document.getElementById("done-banner").classList.add("visible");
 }
 
-function downloadPDF() {
-  
+function failStream(message) {
+  if (streamFinished) return;
+  streamFinished = true;
+  source.close();
+  document.getElementById("skeleton").style.display = "none";
+  document.getElementById("status-dot").classList.add("failed");
+  updateStatus(message);
+  document.getElementById("done-banner").classList.add("visible", "error-banner");
+  document.getElementById("completion-message").textContent = "Some or all results may be incomplete.";
+  const originalCompletion = document.querySelector("#done-banner > div[style]");
+  if (originalCompletion) originalCompletion.hidden = true;
+}
 
-  const btn    = document.getElementById("pdf-btn");
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[char]);
+}
+
+async function downloadPDF() {
+  const btn = document.getElementById("pdf-btn");
   const status = document.getElementById("pdf-status");
-
-  btn.disabled    = true;
-  btn.textContent = "⏳ Generating PDF...";
-  status.textContent = "This takes a few seconds...";
-
-  const form  = document.createElement("form");
-  form.method = "POST";
-  form.action = "/download-pdf";
-  const csrf = document.createElement("input");
-  csrf.type = "hidden"; csrf.name = "csrf_token"; csrf.value = {{ csrf_token | tojson }};
-  form.appendChild(csrf);
-
-  const input   = document.createElement("input");
-  input.type    = "hidden";
-  input.name    = "plan_data";
-  input.value   = JSON.stringify(travelPlanData);
-
-  form.appendChild(input);
-  document.body.appendChild(form);
-  form.submit();
-  document.body.removeChild(form);
-
-  
-  setTimeout(() => {
-    btn.disabled    = false;
-    btn.textContent = "⬇ Download PDF";
-    status.textContent = "✓ Download started!";
-    setTimeout(() => status.textContent = "", 3000);
-  }, 3000);
+  btn.disabled = true;
+  btn.textContent = "Generating PDF?";
+  status.textContent = "Preparing your download?";
+  try {
+    const body = new URLSearchParams({
+      csrf_token: {{ csrf_token | tojson }},
+      plan_data: JSON.stringify(travelPlanData)
+    });
+    const response = await fetch("/download-pdf", { method: "POST", body });
+    if (!response.ok) {
+      let result = {};
+      try { result = await response.json(); } catch (_) { /* Safe fallback below. */ }
+      throw new Error(result.error || "Could not generate the PDF. Please try again.");
+    }
+    const blob = await response.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const destination = String(travelPlanData.meta?.destination || "trip").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    link.href = objectUrl;
+    link.download = `travel-plan-${destination || "trip"}.pdf`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    status.textContent = "PDF download started.";
+  } catch (error) {
+    status.textContent = error.message || "Could not generate the PDF. Please try again.";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Download PDF";
+  }
 }
 
 
 let leafletMap = null; 
 
 function renderMap(pins) {
-  if (!pins || pins.length === 0) return;
+  if (typeof L === "undefined") {
+    document.getElementById("map-status").textContent = "Map tiles could not be loaded. The itinerary and geographic estimates are still available.";
+    return;
+  }
+  pins = Array.isArray(pins) ? pins.filter(pin => Number.isFinite(pin?.lat) && Number.isFinite(pin?.lon)
+    && pin.lat >= -90 && pin.lat <= 90 && pin.lon >= -180 && pin.lon <= 180) : [];
+  if (pins.length === 0) {
+    document.getElementById("map-status").textContent = "No itinerary locations could be mapped.";
+    return;
+  }
+  document.getElementById("map-status").textContent = "";
 
   
   showSection("section-map");
@@ -449,14 +509,16 @@ function renderMap(pins) {
     
     const seenDays = {};
 
+    const validColor = value => /^#[0-9a-f]{6}$/i.test(String(value || "")) ? value : "#7c6aff";
     pins.forEach(pin => {
+      const pinColor = validColor(pin.color);
       const latlng = [pin.lat, pin.lon];
       bounds.push(latlng);
 
       
       const marker = L.circleMarker(latlng, {
         radius:      9,
-        fillColor:   pin.color,
+        fillColor:   pinColor,
         color:       "#ffffff",      
         weight:      2,
         opacity:     1,
@@ -466,17 +528,17 @@ function renderMap(pins) {
      
       marker.bindPopup(`
         <div style="font-family:Arial,sans-serif;min-width:120px">
-          <div style="font-weight:600;font-size:13px;margin-bottom:4px">${pin.name}</div>
+          <div style="font-weight:600;font-size:13px;margin-bottom:4px">${escapeHtml(pin.name)}</div>
           <div style="font-size:11px;color:#666">
-            <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pin.color};margin-right:4px"></span>
-            Day ${pin.day}
+            <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${pinColor};margin-right:4px"></span>
+            Day ${escapeHtml(pin.day)}
           </div>
         </div>
       `);
 
       
       if (!seenDays[pin.day]) {
-        seenDays[pin.day] = pin.color;
+        seenDays[pin.day] = pinColor;
       }
     });
 
@@ -491,8 +553,8 @@ function renderMap(pins) {
     Object.entries(seenDays).sort((a,b) => a[0]-b[0]).forEach(([day, color]) => {
       legend.innerHTML += `
         <div class="legend-item">
-          <div class="legend-dot" style="background:${color}"></div>
-          <span>Day ${day}</span>
+          <div class="legend-dot" style="background:${validColor(color)}"></div>
+          <span>Day ${escapeHtml(day)}</span>
         </div>`;
     });
 
@@ -521,26 +583,26 @@ function renderSection(agentName, data) {
 
 function renderFlights(data) {
   const el = document.getElementById("content-flights");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
-  let html = '<div class="card-grid">';
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
+  let html = '<p class="estimate-note">Generated recommendations do not confirm live fares or seat availability.</p><div class="card-grid">';
   (data.suggested_routes || []).forEach(r => {
     html += `<div class="card">
-      <div class="card-title">${r.route}</div>
-      <div class="card-row"><span>Type</span><span>${r.type}</span></div>
-      <div class="card-row"><span>Duration</span><span>${r.duration}</span></div>
-      <div class="card-row"><span>Est. cost</span><span class="highlight">₹${r.estimated_cost_inr}</span></div>
+      <div class="card-title">${escapeHtml(r.route)}</div>
+      <div class="card-row"><span>Type</span><span>${escapeHtml(r.type)}</span></div>
+      <div class="card-row"><span>Duration</span><span>${escapeHtml(r.duration)}</span></div>
+      <div class="card-row"><span>Estimated cost</span><span class="highlight">₹${escapeHtml(r.estimated_cost_inr)}</span></div>
     </div>`;
   });
   html += '</div>';
   if (data.airlines?.length) {
     html += '<div class="info-row">';
-    html += `<div class="info-chip">🕐 Book ${data.best_time_to_book}</div>`;
-    data.airlines.forEach(a => html += `<div class="info-chip">${a}</div>`);
+    html += `<div class="info-chip">Booking suggestion: ${escapeHtml(data.best_time_to_book)}</div>`;
+    data.airlines.forEach(a => html += `<div class="info-chip">${escapeHtml(a)}</div>`);
     html += '</div>';
   }
   if (data.travel_tips?.length) {
     html += '<ul class="tips-list">';
-    data.travel_tips.forEach(t => html += `<li>${t}</li>`);
+    data.travel_tips.forEach(t => html += `<li>${escapeHtml(t)}</li>`);
     html += '</ul>';
   }
   el.innerHTML = html;
@@ -548,32 +610,32 @@ function renderFlights(data) {
 
 function renderHotels(data) {
   const el = document.getElementById("content-hotels");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
-  let html = '<div class="card-grid">';
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
+  let html = '<p class="estimate-note">Suggestions do not confirm live availability or booking prices.</p><div class="card-grid">';
   (data.recommended_areas || []).forEach(a => {
     html += `<div class="card">
-      <div class="card-title">${a.area}</div>
-      <div class="card-desc">${a.why}</div>
-      <span class="tag">${a.hotel_type}</span>
+      <div class="card-title">${escapeHtml(a.area)}</div>
+      <div class="card-desc">${escapeHtml(a.why)}</div>
+      <span class="tag">${escapeHtml(a.hotel_type)}</span>
     </div>`;
   });
   html += '</div>';
   if (data.budget_breakdown) {
     const b = data.budget_breakdown;
     html += `<div class="budget-tiers">
-      <div class="tier tier-budget"><span class="tier-label">Budget</span><span>${b.budget}</span></div>
-      <div class="tier tier-mid"><span class="tier-label">Mid-range</span><span>${b.mid_range}</span></div>
-      <div class="tier tier-luxury"><span class="tier-label">Luxury</span><span>${b.luxury}</span></div>
+      <div class="tier tier-budget"><span class="tier-label">Budget</span><span>${escapeHtml(b.budget)}</span></div>
+      <div class="tier tier-mid"><span class="tier-label">Mid-range</span><span>${escapeHtml(b.mid_range)}</span></div>
+      <div class="tier tier-luxury"><span class="tier-label">Luxury</span><span>${escapeHtml(b.luxury)}</span></div>
     </div>`;
   }
   if (data.top_picks?.length) {
     html += '<div class="card-grid">';
     data.top_picks.forEach(h => {
       html += `<div class="card">
-        <div class="card-title">${h.name}</div>
-        <div class="card-row"><span>Area</span><span>${h.area}</span></div>
-        <div class="card-row"><span>Tier</span><span>${(h.tier||'').replace('_',' ')}</span></div>
-        <div class="highlights">${(h.highlights||[]).map(x=>`<span class="tag">${x}</span>`).join('')}</div>
+        <div class="card-title">${escapeHtml(h.name)}</div>
+        <div class="card-row"><span>Area</span><span>${escapeHtml(h.area)}</span></div>
+        <div class="card-row"><span>Tier</span><span>${escapeHtml((h.tier||'').replace('_',' '))}</span></div>
+        <div class="highlights">${(h.highlights||[]).map(x=>`<span class="tag">${escapeHtml(x)}</span>`).join('')}</div>
       </div>`;
     });
     html += '</div>';
@@ -583,35 +645,41 @@ function renderHotels(data) {
 
 function renderItinerary(data) {
   const el = document.getElementById("content-itinerary");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
   let html = '<div class="itinerary-list">';
   (data.itinerary || []).forEach(day => {
     html += `<div class="day-card">
       <div class="day-header">
-        <span class="day-num">Day ${day.day}</span>
-        <span class="day-title">${day.title}</span>
+        <span class="day-num">Day ${escapeHtml(day.day)}</span>
+        <span class="day-title">${escapeHtml(day.title)}</span>
       </div>
       <div class="day-body">
-        <div class="time-slot"><span class="time-label">🌅 Morning</span><span>${day.morning}</span></div>
-        <div class="time-slot"><span class="time-label">☀️ Afternoon</span><span>${day.afternoon}</span></div>
-        <div class="time-slot"><span class="time-label">🌙 Evening</span><span>${day.evening}</span></div>
-        ${day.places?.length ? `<div class="day-places">${day.places.map(p=>`<span class="tag">📍 ${p}</span>`).join('')}</div>` : ''}
-        ${day.estimated_local_spend_inr ? `<div class="day-spend">Est. daily spend: <strong>₹${day.estimated_local_spend_inr}</strong></div>` : ''}
+        <div class="time-slot"><span class="time-label">Morning</span><span>${escapeHtml(day.morning)}</span></div>
+        <div class="time-slot"><span class="time-label">Afternoon</span><span>${escapeHtml(day.afternoon)}</span></div>
+        <div class="time-slot"><span class="time-label">Evening</span><span>${escapeHtml(day.evening)}</span></div>
+        ${day.places?.length ? `<div class="day-places">${day.places.map(p=>`<span class="tag">${escapeHtml(p)}</span>`).join('')}</div>` : ''}
+        ${day.estimated_local_spend_inr != null ? `<div class="day-spend">Estimated daily spend: <strong>₹${escapeHtml(day.estimated_local_spend_inr)}</strong></div>` : ''}
       </div>
     </div>`;
   });
   html += '</div>';
   if (data.must_visit?.length) {
     html += '<div class="must-visit"><h3>Must visit</h3><div class="info-row">';
-    data.must_visit.forEach(p => html += `<div class="info-chip">⭐ ${p}</div>`);
+    data.must_visit.forEach(p => html += `<div class="info-chip">${escapeHtml(p)}</div>`);
     html += '</div></div>';
   }
   el.innerHTML = html;
 }
 
+function escapeGeographicText(value) {
+  return String(value ?? '').replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
+}
+
 function renderFeasibility(data) {
   const el = document.getElementById("content-feasibility");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
 
   const verdictColors = { high: "#22c55e", medium: "#f59e0b", low: "#ef4444", unknown: "#64748b" };
   const statusColors  = { ok: "#22c55e", minor_issue: "#f59e0b", flagged: "#ef4444" };
@@ -619,13 +687,29 @@ function renderFeasibility(data) {
 
   let html = `<div class="info-row">
     <div class="info-chip" style="border-color:${verdictColors[verdict]};color:${verdictColors[verdict]}">
-      Overall: ${verdict.toUpperCase()}
+      Overall: ${escapeHtml(verdict.toUpperCase())}
     </div>
   </div>`;
+  html += '<p class="estimate-note">AI commentary and available geographic estimates do not guarantee that every activity or route is feasible.</p>';
 
   if (data.summary) {
-    html += `<p style="margin:12px 0;color:var(--muted)">${data.summary}</p>`;
+    html += `<p style="margin:12px 0;color:var(--muted)">${escapeHtml(data.summary)}</p>`;
   }
+
+  const geo = data.geographic_analysis;
+  if (!geo || geo.road_routes_status === "unavailable") {
+    html += '<p class="error-msg">Geographic data unavailable. Road distance and estimated driving time could not be assessed.</p>';
+  } else if (geo.road_routes_status === "partial") {
+    html += '<p class="refine-status">Partial route information. Estimates are not traffic-aware.</p>';
+  }
+  (data.geographic_warnings || []).forEach(w => { html += `<p class="error-msg">${escapeGeographicText(w)}</p>`; });
+  (geo?.days || []).forEach(day => {
+    html += `<div class="day-card"><div class="day-header"><span class="day-num">Day ${escapeGeographicText(day.day)} geographic estimates</span></div><div class="day-body">`;
+    html += `<div class="time-slot"><span>Straight-line distance: ${day.total_straight_line_distance_km == null ? 'Unavailable' : `${day.total_straight_line_distance_km.toFixed(1)} km`}</span></div>`;
+    html += `<div class="time-slot"><span>Road distance: ${day.total_road_distance_km == null ? 'Unavailable' : `${day.total_road_distance_km.toFixed(1)} km`}</span></div>`;
+    html += `<div class="time-slot"><span>Estimated driving time: ${day.total_estimated_driving_duration_minutes == null ? 'Unavailable' : `${Math.round(day.total_estimated_driving_duration_minutes)} min`} (not traffic-aware)</span></div>`;
+    html += '</div></div>';
+  });
 
   if (data.day_reviews?.length) {
     html += '<div class="itinerary-list">';
@@ -633,10 +717,10 @@ function renderFeasibility(data) {
       const color = statusColors[d.status] || "#64748b";
       html += `<div class="day-card">
         <div class="day-header">
-          <span class="day-num">Day ${d.day}</span>
-          <span class="tag" style="background:${color};color:#fff">${(d.status||'').replace('_',' ')}</span>
+          <span class="day-num">Day ${escapeHtml(d.day)}</span>
+          <span class="tag" style="background:${color};color:#fff">${escapeHtml((d.status||'').replace('_',' '))}</span>
         </div>
-        <div class="day-body"><div class="time-slot"><span>${d.note}</span></div></div>
+        <div class="day-body"><div class="time-slot"><span>${escapeHtml(d.note)}</span></div></div>
       </div>`;
     });
     html += '</div>';
@@ -644,7 +728,7 @@ function renderFeasibility(data) {
 
   if (data.suggestions?.length) {
     html += '<h3 style="margin-top:16px">Suggestions</h3><ul class="tips-list">';
-    data.suggestions.forEach(s => html += `<li>${s}</li>`);
+    data.suggestions.forEach(s => html += `<li>${escapeHtml(s)}</li>`);
     html += '</ul>';
   }
 
@@ -653,30 +737,30 @@ function renderFeasibility(data) {
 
 function renderBudget(data) {
   const el = document.getElementById("content-budget");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
   let html = '<div class="budget-table">';
   Object.entries(data.budget_breakdown || {}).forEach(([cat, vals]) => {
     html += `<div class="budget-row">
-      <span class="budget-category">${cat.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase())}</span>
-      <span class="budget-range">₹${vals.min ?? 'Unavailable'} – ₹${vals.max ?? 'Unavailable'}</span>
-      <span class="budget-note">${vals.note}</span>
+      <span class="budget-category">${escapeHtml(cat.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()))}</span>
+      <span class="budget-range">${vals.min == null ? 'Unavailable' : `₹${escapeHtml(vals.min)}`} – ${vals.max == null ? 'Unavailable' : `₹${escapeHtml(vals.max)}`}</span>
+      <span class="budget-note">${escapeHtml(vals.note)}</span>
     </div>`;
   });
   html += '</div>';
   if (data.total) {
     html += `<div class="total-cards">
-      <div class="total-card total-budget"><span>Budget trip</span><strong>${data.total.budget_trip == null ? 'Unavailable' : `₹${data.total.budget_trip}`}</strong></div>
-      <div class="total-card total-mid"><span>Comfortable</span><strong>${data.total.comfortable_trip == null ? 'Unavailable' : `₹${data.total.comfortable_trip}`}</strong></div>
-      <div class="total-card total-luxury"><span>Luxury</span><strong>${data.total.luxury_trip == null ? 'Unavailable' : `₹${data.total.luxury_trip}`}</strong></div>
+      <div class="total-card total-budget"><span>Budget trip</span><strong>${data.total.budget_trip == null ? 'Unavailable' : `₹${escapeHtml(data.total.budget_trip)}`}</strong></div>
+      <div class="total-card total-mid"><span>Comfortable</span><strong>${data.total.comfortable_trip == null ? 'Unavailable' : `₹${escapeHtml(data.total.comfortable_trip)}`}</strong></div>
+      <div class="total-card total-luxury"><span>Luxury</span><strong>${data.total.luxury_trip == null ? 'Unavailable' : `₹${escapeHtml(data.total.luxury_trip)}`}</strong></div>
     </div>`;
   }
   if (data.per_person) {
-    html += `<p class="budget-note">Per person (₹): budget ${data.per_person.budget_trip ?? 'Unavailable'}, comfortable ${data.per_person.comfortable_trip ?? 'Unavailable'}, luxury ${data.per_person.luxury_trip ?? 'Unavailable'}.</p>`;
+    html += `<p class="budget-note">Per person (₹): budget ${data.per_person.budget_trip == null ? 'Unavailable' : escapeHtml(data.per_person.budget_trip)}, comfortable ${data.per_person.comfortable_trip == null ? 'Unavailable' : escapeHtml(data.per_person.comfortable_trip)}, luxury ${data.per_person.luxury_trip == null ? 'Unavailable' : escapeHtml(data.per_person.luxury_trip)}.</p>`;
   }
-  html += `<p class="budget-note">${data.estimate_status === 'partial' ? 'Some category estimates are unavailable. ' : ''}Estimated in ${data.currency || 'INR'}; not provider-verified prices.</p>`;
+  html += `<p class="budget-note">${data.estimate_status === 'partial' ? 'Some category estimates are unavailable. ' : ''}Estimated in ${escapeHtml(data.currency || 'INR')}; not provider-verified prices.</p>`;
   if (data.money_saving_tips?.length) {
     html += '<ul class="tips-list">';
-    data.money_saving_tips.forEach(t => html += `<li>${t}</li>`);
+    data.money_saving_tips.forEach(t => html += `<li>${escapeHtml(t)}</li>`);
     html += '</ul>';
   }
   el.innerHTML = html;
@@ -684,34 +768,34 @@ function renderBudget(data) {
 
 function renderCulture(data) {
   const el = document.getElementById("content-culture");
-  if (data.error) { el.innerHTML = `<p class="error-msg">${data.error}</p>`; return; }
+  if (data.error) { el.innerHTML = `<p class="error-msg">${escapeHtml(data.error)}</p>`; return; }
   let html = '';
   if (data.must_try_food?.length) {
     html += '<div class="card-grid">';
     data.must_try_food.forEach(f => {
       html += `<div class="card">
-        <div class="card-title">${f.dish}</div>
-        <div class="card-desc">${f.description}</div>
-        <div class="card-row"><span>Where</span><span>${f.where_to_try}</span></div>
+        <div class="card-title">${escapeHtml(f.dish)}</div>
+        <div class="card-desc">${escapeHtml(f.description)}</div>
+        <div class="card-row"><span>Where</span><span>${escapeHtml(f.where_to_try)}</span></div>
       </div>`;
     });
     html += '</div>';
   }
   if (data.cultural_tips?.length) {
     html += '<h3>Cultural tips</h3><ul class="tips-list">';
-    data.cultural_tips.forEach(t => html += `<li>${t}</li>`);
+    data.cultural_tips.forEach(t => html += `<li>${escapeHtml(t)}</li>`);
     html += '</ul>';
   }
   if (data.hidden_gems?.length) {
     html += '<h3>Hidden gems</h3><div class="card-grid">';
     data.hidden_gems.forEach(g => {
-      html += `<div class="card"><div class="card-title">${g.place}</div><div class="card-desc">${g.why}</div></div>`;
+      html += `<div class="card"><div class="card-title">${escapeHtml(g.place)}</div><div class="card-desc">${escapeHtml(g.why)}</div></div>`;
     });
     html += '</div>';
   }
   if (data.things_to_avoid?.length) {
     html += '<h3>Things to avoid</h3><ul class="tips-list tips-warn">';
-    data.things_to_avoid.forEach(t => html += `<li>${t}</li>`);
+    data.things_to_avoid.forEach(t => html += `<li>${escapeHtml(t)}</li>`);
     html += '</ul>';
   }
   el.innerHTML = html;
@@ -744,7 +828,8 @@ async function submitRefine() {
         duration_days:  userInput.duration_days,
         travel_style:   userInput.travel_style,
         itinerary:      travelPlanData.itinerary,
-        feedback:       feedback
+        feedback:       feedback,
+        trip_id:        travelPlanData.meta?.persistence?.trip_id
       })
     });
 
@@ -758,6 +843,7 @@ async function submitRefine() {
 
     travelPlanData.itinerary   = result.itinerary;
     travelPlanData.feasibility = result.feasibility;
+    if (result.persistence) travelPlanData.meta.persistence = result.persistence;
 
     renderItinerary(result.itinerary);
     renderFeasibility(result.feasibility);

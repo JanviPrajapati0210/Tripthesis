@@ -6,8 +6,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Your Trip to {{ plan.meta.destination }} — AI Travel Planner</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 </head>
 <body>
+
+  <nav class="app-nav" aria-label="Main navigation">
+    <a class="brand" href="/">Tripthesis</a>
+    <div class="nav-actions">
+      {% if current_user %}<span class="user-label">Signed in as {{ current_user.display_name }}</span><a href="/trips">Trip history</a>
+      <form method="post" action="/logout" class="inline-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-secondary" type="submit">Log out</button></form>{% endif %}
+    </div>
+  </nav>
 
   <!-- Header -->
   <div class="result-hero">
@@ -24,6 +33,27 @@
   </div>
 
   <div class="container">
+    {% set persistence = plan.meta.get('persistence', {}) %}
+    {% if persistence.status == 'saved' %}
+    <p class="section-agent" style="margin:16px 0" aria-live="polite">Trip saved to history. <a href="/trips">View trip history</a></p>
+    {% elif persistence.status == 'failed' %}
+    <p class="error-msg" style="margin:16px 0" aria-live="polite">{{ persistence.message }} <a href="/trips">Trip history</a></p>
+    {% endif %}
+
+    <div class="result-actions">
+      <button class="btn-secondary" id="result-pdf-button" type="button">Download PDF</button>
+      <span id="result-pdf-status" class="form-status" role="status" aria-live="polite"></span>
+    </div>
+    {% if persistence.status == 'saved' %}
+    <section class="refine-box" aria-labelledby="result-refine-title">
+      <h2 id="result-refine-title">Refine this itinerary</h2>
+      <p class="refine-label">Only the itinerary and feasibility review will be updated.</p>
+      <label for="result-refine-feedback">What would you like to change?</label>
+      <textarea id="result-refine-feedback" maxlength="2000" rows="3" placeholder="For example, make Day 2 more relaxed"></textarea>
+      <button class="btn-primary" id="result-refine-button" type="button">Update itinerary</button>
+      <p id="result-refine-status" class="form-status" role="status" aria-live="polite"></p>
+    </section>
+    {% endif %}
 
     <!-- ✈️ FLIGHTS SECTION -->
     <section class="plan-section">
@@ -34,6 +64,7 @@
           <p class="section-agent">Flights Agent</p>
         </div>
       </div>
+      <p class="estimate-note">Recommendations are generated estimates. They do not confirm live fares or seat availability.</p>
 
       {% if plan.flights.suggested_routes %}
         <div class="card-grid">
@@ -75,6 +106,7 @@
           <p class="section-agent">Hotels Agent</p>
         </div>
       </div>
+      <p class="estimate-note">Hotel and area suggestions do not confirm live availability or booking prices.</p>
 
       {% if plan.hotels.recommended_areas %}
         <div class="card-grid">
@@ -159,7 +191,7 @@
                 {% for place in day.places %}<span class="tag">📍 {{ place }}</span>{% endfor %}
               </div>
               {% endif %}
-              {% if day.estimated_local_spend_inr %}
+              {% if day.estimated_local_spend_inr is defined and day.estimated_local_spend_inr is not none %}
               <div class="day-spend">Est. daily spend: <strong>₹{{ day.estimated_local_spend_inr }}</strong></div>
               {% endif %}
             </div>
@@ -199,6 +231,27 @@
     {% if plan.feasibility.summary %}
     <p style="margin:12px 0;color:var(--muted)">{{ plan.feasibility.summary }}</p>
     {% endif %}
+    <p class="estimate-note">This review combines AI commentary with available geographic estimates. It is not a guarantee that every activity or route is feasible.</p>
+
+    {% set geo = plan.feasibility.geographic_analysis %}
+    {% if not geo or geo.road_routes_status == 'unavailable' %}
+    <p class="error-msg">Geographic data unavailable. Road distance and estimated driving time could not be assessed.</p>
+    {% elif geo.road_routes_status == 'partial' %}
+    <p class="section-agent">Partial route information. Estimates are not traffic-aware.</p>
+    {% endif %}
+    {% for warning in plan.feasibility.geographic_warnings or [] %}
+    <p class="error-msg">{{ warning }}</p>
+    {% endfor %}
+    {% for day in geo.days or [] %}
+    <div class="day-card">
+      <div class="day-header"><span class="day-num">Day {{ day.day }} geographic estimates</span></div>
+      <div class="day-body">
+        <div class="time-slot"><span>Straight-line distance: {{ 'Unavailable' if day.total_straight_line_distance_km is none else '%.1f km'|format(day.total_straight_line_distance_km) }}</span></div>
+        <div class="time-slot"><span>Road distance: {{ 'Unavailable' if day.total_road_distance_km is none else '%.1f km'|format(day.total_road_distance_km) }}</span></div>
+        <div class="time-slot"><span>Estimated driving time: {{ 'Unavailable' if day.total_estimated_driving_duration_minutes is none else '%.0f min'|format(day.total_estimated_driving_duration_minutes) }} (not traffic-aware)</span></div>
+      </div>
+    </div>
+    {% endfor %}
 
     {% if plan.feasibility.day_reviews %}
     <div class="itinerary-list">
@@ -228,6 +281,16 @@
     <p class="error-msg">No feasibility review available.</p>
   {% endif %}
 </section>
+
+    <section class="plan-section" aria-labelledby="saved-map-title">
+      <div class="section-header">
+        <span class="section-icon" aria-hidden="true">Map</span>
+        <div><h2 id="saved-map-title">Interactive Map</h2><p class="section-agent">Locations geocoded from your itinerary</p></div>
+      </div>
+      <div id="saved-map" class="result-map" role="application" aria-label="Map of itinerary places" tabindex="0"></div>
+      <p id="saved-map-status" class="form-status" role="status" aria-live="polite"></p>
+      <div class="map-legend" id="saved-map-legend" aria-label="Map day legend"></div>
+    </section>
 
     <!-- 💰 BUDGET SECTION -->
     <section class="plan-section">
@@ -266,6 +329,15 @@
           </div>
         </div>
         {% endif %}
+
+        {% if plan.budget.per_person %}
+        <p class="budget-note">Estimated per person ({{ plan.budget.currency or 'INR' }}):
+          budget {{ '₹' ~ plan.budget.per_person.budget_trip if plan.budget.per_person.budget_trip is not none else 'Unavailable' }},
+          comfortable {{ '₹' ~ plan.budget.per_person.comfortable_trip if plan.budget.per_person.comfortable_trip is not none else 'Unavailable' }},
+          luxury {{ '₹' ~ plan.budget.per_person.luxury_trip if plan.budget.per_person.luxury_trip is not none else 'Unavailable' }}.
+        </p>
+        {% endif %}
+        <p class="budget-note">Budget, flight, and hotel figures are estimates, not provider-verified prices or availability.</p>
 
         {% if plan.budget.money_saving_tips %}
         <ul class="tips-list">
@@ -338,5 +410,121 @@
     <p>Built with Flask + Groq API · Multi-agent architecture · <a href="/">Plan another trip →</a></p>
   </footer>
 
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script>
+    const savedTripPlan = {{ plan | tojson }};
+    const requestToken = {{ csrf_token | tojson }};
+    const refineButton = document.getElementById('result-refine-button');
+    if (refineButton) {
+      refineButton.addEventListener('click', async () => {
+        const feedback = document.getElementById('result-refine-feedback').value.trim();
+        const status = document.getElementById('result-refine-status');
+        if (!feedback) { status.textContent = 'Enter a change request first.'; return; }
+        refineButton.disabled = true;
+        status.textContent = 'Updating the itinerary and feasibility review…';
+        try {
+          const response = await fetch('/refine-itinerary', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': requestToken },
+            body: JSON.stringify({
+              trip_id: savedTripPlan.meta?.persistence?.trip_id,
+              destination: savedTripPlan.meta?.destination,
+              duration_days: savedTripPlan.meta?.duration_days,
+              travel_style: savedTripPlan.meta?.travel_style,
+              itinerary: savedTripPlan.itinerary,
+              feedback
+            })
+          });
+          let data = {};
+          try { data = await response.json(); } catch (_) { /* Use a safe fallback message. */ }
+          if (!response.ok) throw new Error(data.error || 'The itinerary could not be updated.');
+          status.textContent = 'Saved. Reloading the updated trip…';
+          window.location.reload();
+        } catch (error) {
+          status.textContent = error.message || 'The itinerary could not be updated. Please try again.';
+          refineButton.disabled = false;
+        }
+      });
+    }
+
+    document.getElementById('result-pdf-button').addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const status = document.getElementById('result-pdf-status');
+      button.disabled = true;
+      status.textContent = 'Preparing your PDF…';
+      try {
+        const body = new URLSearchParams({ csrf_token: requestToken, plan_data: JSON.stringify(savedTripPlan) });
+        const response = await fetch('/download-pdf', { method: 'POST', body });
+        if (!response.ok) {
+          let data = {};
+          try { data = await response.json(); } catch (_) { /* Safe fallback below. */ }
+          throw new Error(data.error || 'Could not generate the PDF.');
+        }
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        const destination = String(savedTripPlan.meta?.destination || 'trip').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        link.href = objectUrl;
+        link.download = `travel-plan-${destination || 'trip'}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        status.textContent = 'PDF download started.';
+      } catch (error) {
+        status.textContent = error.message || 'Could not generate the PDF. Please try again.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    (() => {
+      const pins = {{ ((plan.feasibility.get('geographic_analysis') or {}).get('pins') or []) | tojson }};
+      const status = document.getElementById('saved-map-status');
+      if (typeof L === 'undefined') {
+        status.textContent = 'Map tiles could not be loaded. Geographic estimates remain available above.';
+        return;
+      }
+      const validPins = Array.isArray(pins) ? pins.filter(pin => Number.isFinite(pin?.lat) && Number.isFinite(pin?.lon)
+        && pin.lat >= -90 && pin.lat <= 90 && pin.lon >= -180 && pin.lon <= 180) : [];
+      if (!validPins.length) {
+        status.textContent = 'No itinerary locations could be mapped.';
+        return;
+      }
+      const map = L.map('saved-map', { scrollWheelZoom: false });
+      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+        attribution: '© OpenStreetMap contributors, © CARTO', maxZoom: 18
+      }).addTo(map);
+      const bounds = [];
+      const days = new Map();
+      validPins.forEach(pin => {
+        const color = /^#[0-9a-f]{6}$/i.test(String(pin.color || '')) ? pin.color : '#7c6aff';
+        const point = [pin.lat, pin.lon];
+        bounds.push(point);
+        const popup = document.createElement('div');
+        const name = document.createElement('strong');
+        name.textContent = String(pin.name ?? 'Itinerary place');
+        const day = document.createElement('div');
+        day.textContent = `Day ${String(pin.day ?? '')}`;
+        popup.append(name, day);
+        L.circleMarker(point, { radius: 8, fillColor: color, color: '#fff', weight: 2, fillOpacity: 0.9 })
+          .addTo(map).bindPopup(popup);
+        days.set(String(pin.day), color);
+      });
+      map.fitBounds(bounds, { padding: [24, 24] });
+      const legend = document.getElementById('saved-map-legend');
+      [...days.entries()].sort((a, b) => Number(a[0]) - Number(b[0])).forEach(([day, color]) => {
+        const item = document.createElement('span');
+        item.className = 'legend-item';
+        const dot = document.createElement('span');
+        dot.className = 'legend-dot';
+        dot.style.backgroundColor = color;
+        const label = document.createElement('span');
+        label.textContent = `Day ${day}`;
+        item.append(dot, label);
+        legend.append(item);
+      });
+      setTimeout(() => map.invalidateSize(), 100);
+    })();
+  </script>
 </body>
 </html>

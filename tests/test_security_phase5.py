@@ -8,13 +8,21 @@ from agents.pdf_generator import generate_pdf
 
 
 @pytest.fixture
-def client():
+def client(tmp_path):
     # The production limiter is process-local; clear its per-IP state between
     # independent test cases without changing its runtime policy.
     with app_module._limits_lock:
         app_module._limit_events.clear()
+    old_url = app_module.database.url
+    app_module.database.configure(f"sqlite:///{(tmp_path / 'security-tests.sqlite3').as_posix()}")
+    app_module.database.initialize()
     app_module.app.config.update(TESTING=True, SECRET_KEY="phase5-test-secret", MAX_CONTENT_LENGTH=512 * 1024)
-    return app_module.app.test_client()
+    user = app_module.database.create_user("security@example.com", "Security Test", "test-hash")
+    test_client = app_module.app.test_client()
+    with test_client.session_transaction() as current:
+        current["user_id"] = user["id"]
+    yield test_client
+    app_module.database.configure(old_url)
 
 
 def token(client):
@@ -83,6 +91,29 @@ def test_pdf_generator_escapes_untrusted_paragraph_text():
     ]}}).startswith(b"%PDF")
 
 
+def test_pdf_includes_geographic_estimates_without_turning_missing_totals_into_zero():
+    from agents.pdf_generator import geographic_metric
+    plan = {
+        "meta": {"destination": "Goa"},
+        "itinerary": {"itinerary": []},
+        "feasibility": {
+            "overall_feasibility": "medium", "summary": "Review one route.",
+            "day_reviews": [], "suggestions": [], "geographic_warnings": ["<script>alert(1)</script> & partial route"],
+            "geographic_analysis": {
+                "road_routes_status": "partial",
+                "days": [{"day": 1, "total_straight_line_distance_km": 14.2,
+                          "total_road_distance_km": None,
+                          "total_estimated_driving_duration_minutes": None}],
+            },
+        },
+    }
+    pdf = generate_pdf(plan)
+    assert pdf.startswith(b"%PDF")
+    assert len(pdf) > 500
+    assert geographic_metric(None, "km") == "Unavailable"
+    assert geographic_metric(14.2, "km") == "14.2 km"
+
+
 def test_rate_limit_has_separate_buckets(client, monkeypatch):
     csrf = token(client)
     for _ in range(app_module.RATE_LIMITS["plan"][0]):
@@ -91,12 +122,38 @@ def test_rate_limit_has_separate_buckets(client, monkeypatch):
     # Distinct endpoint bucket retains its independent allowance.
     good_itinerary = {"itinerary": [{"day": 1, "title": "Day", "morning": "A", "afternoon": "B", "evening": "C", "places": [], "estimated_local_spend_inr": 0}], "general_tips": [], "must_visit": []}
     monkeypatch.setattr(itinerary_agent, "refine", lambda **kwargs: good_itinerary)
-    monkeypatch.setattr(feasibility_agent, "run", lambda *args: {"overall_feasibility": "unknown", "summary": "", "day_reviews": [], "suggestions": []})
+    monkeypatch.setattr(feasibility_agent, "run", lambda *args, **kwargs: {"overall_feasibility": "unknown", "summary": "", "day_reviews": [], "suggestions": []})
     monkeypatch.setattr(app_module, "geocode_places", lambda *args: [])
     for _ in range(app_module.RATE_LIMITS["refine"][0]):
         good = client.post("/refine-itinerary", json={"feedback": "relax", "itinerary": good_itinerary}, headers={"X-CSRF-Token": csrf})
         assert good.status_code == 200
     assert client.post("/refine-itinerary", json={"feedback": "again", "itinerary": good_itinerary}, headers={"X-CSRF-Token": csrf}).status_code == 429
+
+
+def test_refinement_uses_same_geography_for_review_and_map(client, monkeypatch):
+    csrf = token(client)
+    good_itinerary = {"itinerary": [{"day": 1, "title": "Day", "morning": "A", "afternoon": "B",
+                      "evening": "C", "places": ["A", "B"], "estimated_local_spend_inr": 0}],
+                      "general_tips": [], "must_visit": []}
+    findings = {"road_routes_status": "partial", "pins": [{"name": "A", "lat": 1.0, "lon": 2.0,
+                "day": 1, "color": "#7c6aff"}], "days": []}
+    monkeypatch.setattr(itinerary_agent, "refine", lambda **kwargs: good_itinerary)
+    monkeypatch.setattr(app_module, "analyze_geography_bounded", lambda *args: findings)
+    captured = {}
+    def review(destination, itinerary_result, travel_style, geographic_findings=None):
+        captured["findings"] = geographic_findings
+        return {"overall_feasibility": "medium", "summary": "Review route.",
+                "day_reviews": [], "suggestions": []}
+    monkeypatch.setattr(feasibility_agent, "run", review)
+
+    response = client.post("/refine-itinerary", json={
+        "destination": "Goa", "duration_days": 1, "travel_style": "solo",
+        "feedback": "Keep it relaxed", "itinerary": good_itinerary,
+    }, headers={"X-CSRF-Token": csrf})
+    assert response.status_code == 200
+    assert captured["findings"] == findings
+    assert response.get_json()["feasibility"]["geographic_analysis"] == findings
+    assert response.get_json()["map_pins"] == findings["pins"]
 
 
 def test_cookie_flags_configuration(client):

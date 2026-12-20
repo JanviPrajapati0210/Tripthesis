@@ -157,6 +157,8 @@ class FeasibilityResponse(ResponseModel):
     summary: StrictStr
     day_reviews: list[FeasibilityDayReview]
     suggestions: list[StrictStr]
+    geographic_warnings: list[StrictStr] = Field(default_factory=list)
+    geographic_analysis: dict | None = None
 
 
 AGENT_RESPONSE_MODELS = {

@@ -58,3 +58,13 @@ def test_call_agent_returns_validated_response_shape():
         result = call_agent("prompt", "request", "Flights")
     assert result == VALID["Flights"]
     assert client.chat.completions.create.call_count == 1
+
+
+def test_feasibility_geographic_fields_are_optional_and_validated():
+    base = VALID["Feasibility"]
+    assert FeasibilityResponse.model_validate(base).geographic_warnings == []
+    with_geo = {**base, "geographic_warnings": ["Potentially impractical route"],
+                "geographic_analysis": {"road_routes_status": "partial"}}
+    parsed = FeasibilityResponse.model_validate(with_geo)
+    assert parsed.geographic_warnings == with_geo["geographic_warnings"]
+    assert parsed.geographic_analysis == with_geo["geographic_analysis"]

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Create account — Tripthesis</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <nav class="app-nav" aria-label="Main navigation"><a class="brand" href="/">Tripthesis</a><div class="nav-actions"><a href="/login">Sign in</a></div></nav>
+  <main class="container auth-container">
+    <a class="back-link" href="/">Back to planning</a>
+    <h1>Create your account</h1>
+    {% if error %}<p class="error-msg" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="/register" class="auth-form" id="auth-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="display_name">Display name</label><input id="display_name" type="text" name="display_name" value="{{ display_name or '' }}" minlength="2" maxlength="80" autocomplete="name" required>
+      <label for="email">Email</label><input id="email" type="email" name="email" value="{{ email or '' }}" maxlength="254" autocomplete="email" required>
+      <label for="password">Password</label><input id="password" type="password" name="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+      <small>Use 12–128 characters.</small>
+      <button class="btn-primary" type="submit">Create account</button>
+    </form>
+    <p class="auth-footnote">Already registered? <a href="/login">Sign in</a></p>
+  </main>
+  <script>
+    document.getElementById('auth-form').addEventListener('submit', function () {
+      const button = this.querySelector('button[type="submit"]');
+      if (this.reportValidity()) { button.disabled = true; button.textContent = 'Creating account…'; }
+    });
+  </script>
+</body>
+</html>

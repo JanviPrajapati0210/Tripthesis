@@ -4,3 +4,6 @@ python-dotenv
 reportlab
 gunicorn
 pydantic>=2.7,<3
+SQLAlchemy>=2.0,<3
+psycopg[binary]>=3.1,<4
+alembic>=1.13,<2
